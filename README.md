@@ -152,6 +152,15 @@ make docker-app
 Switching storage needs no new image: change the selector and run `make docker-app` again. Compose
 recreates the app container when its environment changes.
 
+Publish again after every `make docker-build`. Each build rewrites the PostgreSQL catalog to
+point at new Parquet file names, and the remote still holds the previous build's files. The app
+then shows "No queryable lakehouse is available", and its log reports
+`Could not attach the configured DuckLake catalog`. This message also covers missing files: the
+real cause is an HTTP 404 on a `ducklake-<uuid>.parquet` file while the app copies its tables into
+memory at startup. To fix it, run `make upload-dataset` (or `make upload-b2`) and then
+`make docker-app`. To skip remote storage altogether, set `IMDB_DUCKLAKE_ENV=docker` in `.env` so
+the app reads the local `./data` mount.
+
 The Docker defaults are sized for an 8 GB Docker Desktop VM: one concurrent dbt node, two DuckDB
 query threads, and a 6 GB DuckDB memory limit. Override `IMDB_DUCKLAKE_DBT_THREADS`,
 `IMDB_DUCKLAKE_QUERY_THREADS`, or `IMDB_DUCKLAKE_DUCKDB_MEMORY_LIMIT` in `.env` on a larger host.
