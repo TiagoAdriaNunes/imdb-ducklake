@@ -68,6 +68,7 @@ def build_lakehouse(
     python_executable: str,
     environment: Mapping[str, str],
     force_download: bool = False,
+    refresh_download: bool = False,
     show_progress: bool = True,
     progress_factory: Callable[[str], Collector] | None = None,
     reserve_bytes: int = _DEFAULT_RESERVE_BYTES,
@@ -120,12 +121,14 @@ def build_lakehouse(
             stage="acquisition",
             status="started",
             force=force_download,
+            refresh=refresh_download,
         )
         artifacts = downloader.download_all(
             DATASETS,
             raw_dir=settings.raw_dir,
             manifest_path=settings.manifest_path,
             force=force_download,
+            refresh=refresh_download,
         )
         raw_bytes = sum(artifact.manifest_entry.size_bytes for artifact in artifacts)
         build_logger.info(

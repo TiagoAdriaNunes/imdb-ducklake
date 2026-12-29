@@ -109,6 +109,13 @@ def build_command(
             help="Download every archive before building, even when verified copies exist.",
         ),
     ] = False,
+    refresh: Annotated[
+        bool,
+        typer.Option(
+            "--refresh",
+            help="Download only the archives IMDb has replaced since the local copies.",
+        ),
+    ] = False,
     data_dir: Annotated[
         Path | None,
         typer.Option(
@@ -135,6 +142,7 @@ def build_command(
                 python_executable=python_executable,
                 environment=environ,
                 force_download=force_download,
+                refresh_download=refresh,
                 progress_factory=lambda build_id: _progress_collector(settings, build_id),
             )
         action = "Published" if settings.catalog_url is not None else "Promoted"
@@ -152,6 +160,13 @@ def download_command(
     force: Annotated[
         bool,
         typer.Option("--force", help="Download every archive even when a verified copy exists."),
+    ] = False,
+    refresh: Annotated[
+        bool,
+        typer.Option(
+            "--refresh",
+            help="Download only the archives IMDb has replaced since the local copies.",
+        ),
     ] = False,
     data_dir: Annotated[
         Path | None,
@@ -177,6 +192,7 @@ def download_command(
                 raw_dir=settings.raw_dir,
                 manifest_path=settings.manifest_path,
                 force=force,
+                refresh=refresh,
             )
         total_bytes = sum(artifact.manifest_entry.size_bytes for artifact in artifacts)
         typer.echo(f"Verified {len(artifacts)} archives ({total_bytes:,} bytes).")

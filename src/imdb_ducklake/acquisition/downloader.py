@@ -5,8 +5,10 @@ from __future__ import annotations
 import gzip
 import hashlib
 import os
+import threading
 import time
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,6 +28,8 @@ from imdb_ducklake.exceptions import AcquisitionError
 Clock = Callable[[], datetime]
 Sleeper = Callable[[float], None]
 
+_DEFAULT_WORKERS = 3
+
 
 @dataclass(frozen=True, slots=True)
 class VerifiedArtifact:
@@ -40,6 +44,10 @@ class _RetryableResponseError(Exception):
     pass
 
 
+class _AcquisitionStoppedError(Exception):
+    """Another archive failed or the user interrupted; never the error that gets reported."""
+
+
 def load_verified_artifacts(
     datasets: Iterable[DatasetSpec],
     *,
@@ -51,22 +59,23 @@ def load_verified_artifacts(
     if chunk_size < 1:
         raise ValueError("chunk_size must be at least one")
     manifest = load_manifest(manifest_path)
-    artifacts: list[VerifiedArtifact] = []
-    manifest_changed = False
-    for dataset in datasets:
+
+    def verify(dataset: DatasetSpec) -> VerifiedArtifact:
         entry = manifest.get(dataset.table_name)
         if entry is None:
             raise AcquisitionError(f"Manifest has no verified entry for {dataset.file_name}")
         path = raw_dir / dataset.file_name
         row_count = _verify_retained_artifact(dataset, path, entry, chunk_size=chunk_size)
-        verified_entry = replace(entry, row_count=row_count)
-        if verified_entry != entry:
-            manifest = manifest.upsert(verified_entry)
-            manifest_changed = True
-        artifacts.append(VerifiedArtifact(dataset, path, verified_entry))
-    if manifest_changed:
-        write_manifest(manifest_path, manifest)
-    return tuple(artifacts)
+        return VerifiedArtifact(dataset, path, replace(entry, row_count=row_count))
+
+    with ThreadPoolExecutor(_DEFAULT_WORKERS, thread_name_prefix="verify") as executor:
+        artifacts = tuple(executor.map(verify, datasets))
+    updated = manifest
+    for artifact in artifacts:
+        updated = updated.upsert(artifact.manifest_entry)
+    if updated != manifest:
+        write_manifest(manifest_path, updated)
+    return artifacts
 
 
 class Downloader:
@@ -77,16 +86,20 @@ class Downloader:
         client: httpx.Client,
         *,
         attempts: int = 3,
+        workers: int = _DEFAULT_WORKERS,
         chunk_size: int = 1024 * 1024,
         clock: Clock | None = None,
         sleeper: Sleeper = time.sleep,
     ) -> None:
         if attempts < 1:
             raise ValueError("attempts must be at least one")
+        if workers < 1:
+            raise ValueError("workers must be at least one")
         if chunk_size < 1:
             raise ValueError("chunk_size must be at least one")
         self._client = client
         self._attempts = attempts
+        self._workers = workers
         self._chunk_size = chunk_size
         self._clock = clock or (lambda: datetime.now(UTC))
         self._sleeper = sleeper
@@ -98,24 +111,56 @@ class Downloader:
         raw_dir: Path,
         manifest_path: Path,
         force: bool = False,
+        refresh: bool = False,
         batch_id: str | None = None,
     ) -> tuple[VerifiedArtifact, ...]:
-        """Acquire every dataset and persist progress after each verified archive."""
+        """Acquire datasets in parallel and persist progress after each verified archive.
+
+        ``refresh`` re-downloads only archives IMDb has replaced; ``force`` re-downloads all.
+        """
         raw_dir.mkdir(parents=True, exist_ok=True)
         manifest = load_manifest(manifest_path)
         acquisition_batch_id = batch_id or uuid4().hex
-        artifacts: list[VerifiedArtifact] = []
+        ordered = tuple(datasets)
+        acquired: dict[str, VerifiedArtifact] = {}
+        first_error: BaseException | None = None
+        # Set on the first failure or Ctrl-C: running downloads stop and keep their .part to resume.
+        stop = threading.Event()
 
-        for dataset in datasets:
-            target = raw_dir / dataset.file_name
-            current_entry = manifest.get(dataset.table_name)
-            if not force and current_entry is not None:
-                reusable_entry = self._reusable_entry(dataset, target, current_entry)
-                if reusable_entry is not None:
-                    if reusable_entry != current_entry:
-                        manifest = manifest.upsert(reusable_entry)
+        with ThreadPoolExecutor(self._workers, thread_name_prefix="acquire") as executor:
+            futures = {
+                executor.submit(
+                    self._acquire,
+                    dataset,
+                    target=raw_dir / dataset.file_name,
+                    current_entry=manifest.get(dataset.table_name),
+                    batch_id=acquisition_batch_id,
+                    force=force,
+                    refresh=refresh,
+                    stop=stop,
+                ): dataset
+                for dataset in ordered
+            }
+            try:
+                for future in as_completed(futures):
+                    if future.cancelled():
+                        continue
+                    error = future.exception()
+                    if error is not None:
+                        if first_error is None:
+                            first_error = error
+                            stop.set()
+                            executor.shutdown(wait=False, cancel_futures=True)
+                        continue
+                    # Only this thread touches the manifest.
+                    dataset = futures[future]
+                    entry, reused = future.result()
+                    if entry != manifest.get(dataset.table_name):
+                        manifest = manifest.upsert(entry)
                         write_manifest(manifest_path, manifest)
-                    artifacts.append(VerifiedArtifact(dataset, target, reusable_entry))
+                    acquired[dataset.table_name] = VerifiedArtifact(
+                        dataset, raw_dir / dataset.file_name, entry
+                    )
                     logger.info(
                         "Dataset acquired",
                         event_code="dataset_acquired",
@@ -123,31 +168,40 @@ class Downloader:
                         status="completed",
                         dataset=dataset.table_name,
                         file_name=dataset.file_name,
-                        bytes=reusable_entry.size_bytes,
-                        reused=True,
+                        bytes=entry.size_bytes,
+                        reused=reused,
                     )
-                    continue
+            except BaseException:
+                stop.set()
+                executor.shutdown(wait=False, cancel_futures=True)
+                raise
+        if first_error is not None:
+            raise first_error
+        return tuple(acquired[dataset.table_name] for dataset in ordered)
 
-            entry = self._download_with_retries(
-                dataset,
-                target=target,
-                batch_id=acquisition_batch_id,
-            )
-            manifest = manifest.upsert(entry)
-            write_manifest(manifest_path, manifest)
-            artifacts.append(VerifiedArtifact(dataset, target, entry))
-            logger.info(
-                "Dataset acquired",
-                event_code="dataset_acquired",
-                stage="acquisition",
-                status="completed",
-                dataset=dataset.table_name,
-                file_name=dataset.file_name,
-                bytes=entry.size_bytes,
-                reused=False,
-            )
-
-        return tuple(artifacts)
+    def _acquire(
+        self,
+        dataset: DatasetSpec,
+        *,
+        target: Path,
+        current_entry: ManifestEntry | None,
+        batch_id: str,
+        force: bool,
+        refresh: bool,
+        stop: threading.Event,
+    ) -> tuple[ManifestEntry, bool]:
+        """Return the verified entry and whether the local archive was reused."""
+        reusable = (
+            self._reusable_entry(dataset, target, current_entry)
+            if not force and current_entry is not None
+            else None
+        )
+        if reusable is not None and not refresh:
+            return reusable, True
+        entry = self._download_with_retries(
+            dataset, target=target, batch_id=batch_id, reusable=reusable, stop=stop
+        )
+        return entry, entry is reusable
 
     def _reusable_entry(
         self,
@@ -172,11 +226,17 @@ class Downloader:
         *,
         target: Path,
         batch_id: str,
+        reusable: ManifestEntry | None,
+        stop: threading.Event,
     ) -> ManifestEntry:
         last_error: Exception | None = None
         for attempt in range(1, self._attempts + 1):
+            if stop.is_set():
+                raise _AcquisitionStoppedError(dataset.file_name)
             try:
-                return self._download_once(dataset, target=target, batch_id=batch_id)
+                return self._download_once(
+                    dataset, target=target, batch_id=batch_id, reusable=reusable, stop=stop
+                )
             except (httpx.TransportError, _RetryableResponseError) as error:
                 last_error = error
                 if attempt < self._attempts:
@@ -212,10 +272,14 @@ class Downloader:
         *,
         target: Path,
         batch_id: str,
+        reusable: ManifestEntry | None,
+        stop: threading.Event,
     ) -> ManifestEntry:
         temporary = target.with_name(f"{target.name}.part")
         resume_offset = temporary.stat().st_size if temporary.exists() else 0
-        request_headers = {"Range": f"bytes={resume_offset}-"} if resume_offset else None
+        request_headers = {"Range": f"bytes={resume_offset}-"} if resume_offset else {}
+        if reusable is not None and reusable.etag:
+            request_headers["If-None-Match"] = reusable.etag
         digest = hashlib.sha256()
         size_bytes = resume_offset
         response_bytes = 0
@@ -227,6 +291,8 @@ class Downloader:
                     raise _RetryableResponseError(
                         f"{dataset.url} returned HTTP {response.status_code}"
                     )
+                if reusable is not None and response.status_code == 304:
+                    return reusable
                 if resume_offset and response.status_code == 416:
                     temporary.unlink(missing_ok=True)
                     raise _RetryableResponseError(
@@ -269,6 +335,8 @@ class Downloader:
 
                 with temporary.open(output_mode) as output:
                     for chunk in response.iter_raw(chunk_size=self._chunk_size):
+                        if stop.is_set():
+                            raise _AcquisitionStoppedError(dataset.file_name)
                         output.write(chunk)
                         digest.update(chunk)
                         size_bytes += len(chunk)
