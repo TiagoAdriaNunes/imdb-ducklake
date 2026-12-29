@@ -224,7 +224,8 @@ make download
 Verified archives are reused on later runs. If a transfer was interrupted, the downloader keeps
 its `.part` file and resumes from the last saved byte when the server supports range requests.
 
-IMDb replaces its files daily. To download only the ones that changed since your copies:
+IMDb replaces its files about twice a day. To move to its newest complete export, downloading only the
+files you don't have yet:
 
 ```console
 make download ARGS=--refresh
@@ -382,7 +383,7 @@ make transform
 
 The command builds the `staging`, `intermediate`, `marts`, and `app` schemas and prints dbt's complete
 result. Known sparse IMDb relationship gaps are measured as ratios and fail the build if they
-exceed 0.01% (0.1% for episode → title, since IMDb's episode export can list episodes newer than
+exceed 0.01% (0.05% for credit → person; 0.1% for episode → title, since IMDb's episode export can list episodes newer than
 `title.basics`); they are not patched in the source data. Director and writer name arrays are materialized
 separately to keep peak DuckDB memory bounded. A successful run also drops relations whose model
 was deleted. If more than one staged build exists,

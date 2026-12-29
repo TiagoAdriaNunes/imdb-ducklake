@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from uuid import uuid4
@@ -30,6 +30,10 @@ Clock = Callable[[], datetime]
 Sleeper = Callable[[float], None]
 
 _DEFAULT_WORKERS = 3
+# IMDb's CDN caches each file separately per Accept-Encoding, so one may hold an older export.
+_CACHE_VARIANTS = ("identity", "gzip")
+# One export's files are written within minutes; exports are about 12 hours apart.
+_EXPORT_WINDOW = timedelta(hours=1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +43,15 @@ class VerifiedArtifact:
     dataset: DatasetSpec
     path: Path
     manifest_entry: ManifestEntry
+
+
+@dataclass(frozen=True, slots=True)
+class _Source:
+    """One available copy of an archive: the local one, or a CDN cache variant."""
+
+    modified: datetime
+    last_modified: str
+    variant: str | None  # None: the verified local copy
 
 
 class _RetryableResponseError(Exception):
@@ -117,7 +130,9 @@ class Downloader:
     ) -> tuple[VerifiedArtifact, ...]:
         """Acquire datasets in parallel and persist progress after each verified archive.
 
-        ``refresh`` re-downloads only archives IMDb has replaced; ``force`` re-downloads all.
+        ``refresh`` moves to the newest export IMDb serves completely, downloading only archives
+        not already held locally; ``force`` re-downloads all. Whenever anything is downloaded, all
+        archives come from one export, since mixed exports reference rows the others lack.
         """
         raw_dir.mkdir(parents=True, exist_ok=True)
         manifest = load_manifest(manifest_path)
@@ -129,15 +144,39 @@ class Downloader:
         stop = threading.Event()
 
         with ThreadPoolExecutor(self._workers, thread_name_prefix="acquire") as executor:
+            reusable = dict(
+                zip(
+                    (dataset.table_name for dataset in ordered),
+                    executor.map(
+                        lambda dataset: self._reusable_entry(
+                            dataset,
+                            raw_dir / dataset.file_name,
+                            None if force else manifest.get(dataset.table_name),
+                        ),
+                        ordered,
+                    ),
+                    strict=True,
+                )
+            )
+            incomplete = None in reusable.values()
+            plan = (
+                self._plan_export(ordered, reusable, executor)
+                if refresh or (incomplete and len(ordered) > 1)
+                else None
+            )
             futures = {
                 executor.submit(
                     self._acquire,
                     dataset,
                     target=raw_dir / dataset.file_name,
-                    current_entry=manifest.get(dataset.table_name),
+                    reusable=(
+                        reusable[dataset.table_name]
+                        if (plan is None and not refresh)
+                        or (plan is not None and plan[dataset.table_name].variant is None)
+                        else None
+                    ),
+                    source=plan[dataset.table_name] if plan is not None else None,
                     batch_id=acquisition_batch_id,
-                    force=force,
-                    refresh=refresh,
                     stop=stop,
                 ): dataset
                 for dataset in ordered
@@ -185,31 +224,98 @@ class Downloader:
         dataset: DatasetSpec,
         *,
         target: Path,
-        current_entry: ManifestEntry | None,
+        reusable: ManifestEntry | None,
+        source: _Source | None,
         batch_id: str,
-        force: bool,
-        refresh: bool,
         stop: threading.Event,
     ) -> tuple[ManifestEntry, bool]:
         """Return the verified entry and whether the local archive was reused."""
-        reusable = (
-            self._reusable_entry(dataset, target, current_entry)
-            if not force and current_entry is not None
-            else None
-        )
-        if reusable is not None and not refresh:
+        if reusable is not None:
             return reusable, True
         entry = self._download_with_retries(
-            dataset, target=target, batch_id=batch_id, reusable=reusable, stop=stop
+            dataset, target=target, batch_id=batch_id, source=source, stop=stop
         )
-        return entry, entry is reusable
+        return entry, False
+
+    def _plan_export(
+        self,
+        datasets: tuple[DatasetSpec, ...],
+        reusable: dict[str, ManifestEntry | None],
+        executor: ThreadPoolExecutor,
+    ) -> dict[str, _Source] | None:
+        """Pick, per archive, a copy from the newest export available for all of them.
+
+        None if some archive has no dated copy; plain downloads then report the real error.
+        """
+        available = dict(
+            zip(
+                (dataset.table_name for dataset in datasets),
+                executor.map(
+                    lambda dataset: self._sources(dataset, reusable[dataset.table_name]), datasets
+                ),
+                strict=True,
+            )
+        )
+        if not all(available.values()):
+            return None
+        newest_first = sorted(
+            {source.modified for sources in available.values() for source in sources}, reverse=True
+        )
+        for latest in newest_first:
+            plan = {}
+            for table_name, sources in available.items():
+                matching = [
+                    source
+                    for source in sources
+                    if latest - _EXPORT_WINDOW <= source.modified <= latest
+                ]
+                if not matching:
+                    break
+                # Newest copy; the local one wins a tie.
+                plan[table_name] = max(
+                    matching, key=lambda source: (source.modified, source.variant is None)
+                )
+            else:
+                logger.info(
+                    "Source export selected",
+                    event_code="source_export_selected",
+                    stage="acquisition",
+                    status="completed",
+                    export=latest.isoformat(),
+                    downloads=sum(source.variant is not None for source in plan.values()),
+                )
+                return plan
+        raise AcquisitionError(
+            "IMDb's servers do not currently offer all archives from one export, and mixing "
+            "exports fails the relationship tests. Local archives were left unchanged; try again "
+            "in a few hours."
+        )
+
+    def _sources(self, dataset: DatasetSpec, local: ManifestEntry | None) -> list[_Source]:
+        found: list[tuple[str | None, str | None]] = []
+        if local is not None:
+            found.append((local.last_modified, None))
+        for variant in _CACHE_VARIANTS:
+            try:
+                response = self._client.head(dataset.url, headers={"Accept-Encoding": variant})
+            except httpx.TransportError:
+                continue
+            if response.status_code == 200:
+                found.append((response.headers.get("last-modified"), variant))
+        return [
+            _Source(modified, last_modified, variant)
+            for last_modified, variant in found
+            if last_modified and (modified := _parse_http_date(last_modified)) is not None
+        ]
 
     def _reusable_entry(
         self,
         dataset: DatasetSpec,
         target: Path,
-        entry: ManifestEntry,
+        entry: ManifestEntry | None,
     ) -> ManifestEntry | None:
+        if entry is None:
+            return None
         try:
             row_count = _verify_retained_artifact(
                 dataset,
@@ -227,7 +333,7 @@ class Downloader:
         *,
         target: Path,
         batch_id: str,
-        reusable: ManifestEntry | None,
+        source: _Source | None,
         stop: threading.Event,
     ) -> ManifestEntry:
         last_error: Exception | None = None
@@ -236,7 +342,7 @@ class Downloader:
                 raise _AcquisitionStoppedError(dataset.file_name)
             try:
                 return self._download_once(
-                    dataset, target=target, batch_id=batch_id, reusable=reusable, stop=stop
+                    dataset, target=target, batch_id=batch_id, source=source, stop=stop
                 )
             except (httpx.TransportError, _RetryableResponseError) as error:
                 last_error = error
@@ -273,14 +379,14 @@ class Downloader:
         *,
         target: Path,
         batch_id: str,
-        reusable: ManifestEntry | None,
+        source: _Source | None,
         stop: threading.Event,
     ) -> ManifestEntry:
         temporary = target.with_name(f"{target.name}.part")
         resume_offset = temporary.stat().st_size if temporary.exists() else 0
         request_headers = {"Range": f"bytes={resume_offset}-"} if resume_offset else {}
-        if reusable is not None and reusable.etag:
-            request_headers["If-None-Match"] = reusable.etag
+        if source is not None and source.variant is not None:
+            request_headers["Accept-Encoding"] = source.variant
         digest = hashlib.sha256()
         size_bytes = resume_offset
         response_bytes = 0
@@ -292,14 +398,14 @@ class Downloader:
                     raise _RetryableResponseError(
                         f"{dataset.url} returned HTTP {response.status_code}"
                     )
-                if reusable is not None and (
-                    response.status_code == 304
-                    or (
-                        response.status_code in {200, 206}
-                        and _is_older(response.headers.get("last-modified"), reusable.last_modified)
-                    )
+                if (
+                    source is not None
+                    and response.status_code in {200, 206}
+                    and response.headers.get("last-modified") != source.last_modified
                 ):
-                    return reusable
+                    raise _RetryableResponseError(
+                        f"{dataset.url} no longer serves the selected export"
+                    )
                 if resume_offset and response.status_code == 416:
                     temporary.unlink(missing_ok=True)
                     raise _RetryableResponseError(
@@ -395,14 +501,12 @@ class Downloader:
             raise AcquisitionError(f"Could not store {dataset.file_name} at {target}") from error
 
 
-def _is_older(served: str | None, local: str | None) -> bool:
-    """Whether IMDb's CDN served an earlier export than the local copy; its caches can lag a day."""
-    if served is None or local is None:
-        return False
+def _parse_http_date(value: str) -> datetime | None:
     try:
-        return parsedate_to_datetime(served) < parsedate_to_datetime(local)
+        parsed = parsedate_to_datetime(value)
     except (TypeError, ValueError):
-        return False
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
 def _validate_content_range(

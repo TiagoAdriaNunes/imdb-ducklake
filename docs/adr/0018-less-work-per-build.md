@@ -11,8 +11,11 @@ computing less. Archives were also reused forever unless `--force-download` refe
 
 ## Decision
 
-- Archives are downloaded and verified three at a time. `--refresh` sends the saved ETag as
-  `If-None-Match`, so only archives IMDb has replaced are downloaded.
+- Archives are downloaded and verified three at a time, always from one export. IMDb's CDN caches
+  each file separately per `Accept-Encoding`, and the caches can hold exports 12 hours apart; mixing
+  them failed four relationship tests. The downloader reads `Last-Modified` from both caches and
+  takes the newest export available for all files, or stops. `--refresh` skips files already held.
+- `bridge_title_credits` → `dim_people` tolerates 0.05% orphans: one export alone has 0.0157%.
 - `mart_title_search` joins its inputs directly. `int_title_search_core` and
   `int_title_search_credits` wrote 13M rows each only to be joined again.
 - `int_title_crew_lists` builds director and writer names in one pass instead of two models.
