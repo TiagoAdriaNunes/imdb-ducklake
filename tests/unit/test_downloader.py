@@ -661,3 +661,30 @@ def test_failure_stops_running_downloads_and_keeps_their_partial_files(tmp_path)
         )
 
     assert (raw_dir / f"{SPEC.file_name}.part").read_bytes()[:10] == body[:10]
+
+
+def test_refresh_keeps_local_archive_when_server_offers_an_older_export(tmp_path) -> None:
+    exports = [
+        (_archive(row="1\tnew"), '"new"', "Mon, 28 Dec 2026 12:52:06 GMT"),
+        (_archive(row="1\told"), '"old"', "Mon, 28 Dec 2026 00:33:46 GMT"),
+    ]
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        body, etag, last_modified = exports.pop(0)
+        return httpx.Response(
+            200,
+            stream=httpx.ByteStream(body),
+            headers={"etag": etag, "last-modified": last_modified},
+        )
+
+    raw_dir, manifest_path = _paths(tmp_path)
+    paths = {"raw_dir": raw_dir, "manifest_path": manifest_path}
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        downloader = Downloader(client, clock=lambda: NOW)
+        first = downloader.download_all([SPEC], **paths)
+        content = first[0].path.read_bytes()
+        second = downloader.download_all([SPEC], refresh=True, **paths)
+
+    assert exports == []
+    assert second == first
+    assert second[0].path.read_bytes() == content

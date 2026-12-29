@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -291,7 +292,13 @@ class Downloader:
                     raise _RetryableResponseError(
                         f"{dataset.url} returned HTTP {response.status_code}"
                     )
-                if reusable is not None and response.status_code == 304:
+                if reusable is not None and (
+                    response.status_code == 304
+                    or (
+                        response.status_code in {200, 206}
+                        and _is_older(response.headers.get("last-modified"), reusable.last_modified)
+                    )
+                ):
                     return reusable
                 if resume_offset and response.status_code == 416:
                     temporary.unlink(missing_ok=True)
@@ -386,6 +393,16 @@ class Downloader:
                 )
         except OSError as error:
             raise AcquisitionError(f"Could not store {dataset.file_name} at {target}") from error
+
+
+def _is_older(served: str | None, local: str | None) -> bool:
+    """Whether IMDb's CDN served an earlier export than the local copy; its caches can lag a day."""
+    if served is None or local is None:
+        return False
+    try:
+        return parsedate_to_datetime(served) < parsedate_to_datetime(local)
+    except (TypeError, ValueError):
+        return False
 
 
 def _validate_content_range(
