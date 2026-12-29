@@ -568,38 +568,6 @@ def test_non_retryable_http_error_has_context(tmp_path) -> None:
         Downloader(client).download_all([SPEC], raw_dir=raw_dir, manifest_path=manifest_path)
 
 
-def test_refresh_downloads_only_archives_with_a_new_etag(tmp_path) -> None:
-    other = replace(SPEC, name="other", file_name="other.tsv.gz", table_name="other")
-    bodies = {SPEC.url: _archive(), other.url: _archive()}
-    etags = {SPEC.url: '"a1"', other.url: '"b1"'}
-    downloads: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        url = str(request.url)
-        if request.headers.get("if-none-match") == etags[url]:
-            return httpx.Response(304)
-        downloads.append(url)
-        return httpx.Response(
-            200, stream=httpx.ByteStream(bodies[url]), headers={"etag": etags[url]}
-        )
-
-    raw_dir, manifest_path = _paths(tmp_path)
-    paths = {"raw_dir": raw_dir, "manifest_path": manifest_path}
-    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        downloader = Downloader(client, clock=lambda: NOW)
-        first = downloader.download_all([SPEC, other], **paths)
-        assert downloader.download_all([SPEC, other], refresh=True, **paths) == first
-        downloads.clear()
-
-        bodies[other.url], etags[other.url] = _archive(row="2\tnew"), '"b2"'
-        second = downloader.download_all([SPEC, other], refresh=True, **paths)
-
-    assert downloads == [other.url]
-    assert second[0] == first[0]
-    assert second[1].manifest_entry.etag == '"b2"'
-    assert second[1].path.read_bytes() == bodies[other.url]
-
-
 def test_parallel_failure_reports_real_error_and_keeps_finished_archives(tmp_path) -> None:
     body = _archive()
     bad = replace(SPEC, name="bad", file_name="bad.tsv.gz", table_name="bad")
@@ -607,6 +575,8 @@ def test_parallel_failure_reports_real_error_and_keeps_finished_archives(tmp_pat
     raw_dir, manifest_path = _paths(tmp_path)
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":  # undated copies: no export planning
+            return httpx.Response(200)
         if str(request.url) == bad.url:
             assert good_saved.wait(10)
             return httpx.Response(404)
@@ -646,6 +616,8 @@ def test_failure_stops_running_downloads_and_keeps_their_partial_files(tmp_path)
                 yield b"\0"
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":  # undated copies: no export planning
+            return httpx.Response(200)
         if str(request.url) == bad.url:
             assert first_chunk_sent.wait(10)
             return httpx.Response(404)
@@ -663,28 +635,85 @@ def test_failure_stops_running_downloads_and_keeps_their_partial_files(tmp_path)
     assert (raw_dir / f"{SPEC.file_name}.part").read_bytes()[:10] == body[:10]
 
 
-def test_refresh_keeps_local_archive_when_server_offers_an_older_export(tmp_path) -> None:
-    exports = [
-        (_archive(row="1\tnew"), '"new"', "Mon, 28 Dec 2026 12:52:06 GMT"),
-        (_archive(row="1\told"), '"old"', "Mon, 28 Dec 2026 00:33:46 GMT"),
-    ]
+OTHER = replace(SPEC, name="other", file_name="other.tsv.gz", table_name="other")
+OLD_EXPORT = "Mon, 28 Dec 2026 00:33:24 GMT"
+NEW_EXPORT = "Mon, 28 Dec 2026 12:52:06 GMT"
 
-    def handler(_request: httpx.Request) -> httpx.Response:
-        body, etag, last_modified = exports.pop(0)
-        return httpx.Response(
-            200,
-            stream=httpx.ByteStream(body),
-            headers={"etag": etag, "last-modified": last_modified},
+
+class FakeCdn:
+    """Serves one export per (url, Accept-Encoding) cache and records downloads."""
+
+    def __init__(self, exports: dict[tuple[str, str], str]) -> None:
+        self.exports = exports
+        self.downloads: list[tuple[str, str]] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        gzip_cache = "gzip" in request.headers["accept-encoding"]
+        key = (str(request.url), "gzip" if gzip_cache else "identity")
+        headers = {"last-modified": self.exports[key]}
+        if request.method == "HEAD":
+            return httpx.Response(200, headers=headers)
+        self.downloads.append(key)
+        return httpx.Response(200, stream=httpx.ByteStream(self.body(key)), headers=headers)
+
+    def body(self, key: tuple[str, str]) -> bytes:
+        return _archive(row=f"1\t{self.exports[key]}")
+
+
+def _cdn(spec: str, spec_gzip: str, other: str, other_gzip: str) -> FakeCdn:
+    return FakeCdn(
+        {
+            (SPEC.url, "identity"): spec,
+            (SPEC.url, "gzip"): spec_gzip,
+            (OTHER.url, "identity"): other,
+            (OTHER.url, "gzip"): other_gzip,
+        }
+    )
+
+
+def test_first_download_takes_one_export_from_whichever_cache_has_it(tmp_path) -> None:
+    cdn = _cdn(NEW_EXPORT, OLD_EXPORT, OLD_EXPORT, NEW_EXPORT)
+    raw_dir, manifest_path = _paths(tmp_path)
+    with httpx.Client(transport=httpx.MockTransport(cdn)) as client:
+        artifacts = Downloader(client).download_all(
+            [SPEC, OTHER], raw_dir=raw_dir, manifest_path=manifest_path
         )
 
+    assert sorted(cdn.downloads) == sorted([(SPEC.url, "identity"), (OTHER.url, "gzip")])
+    assert [artifact.manifest_entry.last_modified for artifact in artifacts] == [NEW_EXPORT] * 2
+
+
+def test_refresh_downloads_only_archives_missing_from_the_newest_export(tmp_path) -> None:
     raw_dir, manifest_path = _paths(tmp_path)
     paths = {"raw_dir": raw_dir, "manifest_path": manifest_path}
-    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        downloader = Downloader(client, clock=lambda: NOW)
+    cdn = _cdn(NEW_EXPORT, NEW_EXPORT, OLD_EXPORT, OLD_EXPORT)
+    with httpx.Client(transport=httpx.MockTransport(cdn)) as client:
+        downloader = Downloader(client)
+        # Separately acquired archives end up mixed, as older versions of this downloader left them.
         first = downloader.download_all([SPEC], **paths)
-        content = first[0].path.read_bytes()
-        second = downloader.download_all([SPEC], refresh=True, **paths)
+        downloader.download_all([OTHER], **paths)
+        cdn.downloads.clear()
+        cdn.exports[(SPEC.url, "gzip")] = OLD_EXPORT
+        cdn.exports[(OTHER.url, "identity")] = NEW_EXPORT
 
-    assert exports == []
-    assert second == first
-    assert second[0].path.read_bytes() == content
+        refreshed = downloader.download_all([SPEC, OTHER], refresh=True, **paths)
+        assert cdn.downloads == [(OTHER.url, "identity")]
+        assert refreshed[0] == first[0]
+        assert refreshed[1].manifest_entry.last_modified == NEW_EXPORT
+
+        # Every cache now lags behind the local export: nothing is downgraded.
+        cdn.exports = dict.fromkeys(cdn.exports, OLD_EXPORT)
+        assert downloader.download_all([SPEC, OTHER], refresh=True, **paths) == refreshed
+        assert len(cdn.downloads) == 1
+
+
+def test_stops_before_downloading_when_no_export_is_complete(tmp_path) -> None:
+    cdn = _cdn(NEW_EXPORT, NEW_EXPORT, OLD_EXPORT, OLD_EXPORT)
+    raw_dir, manifest_path = _paths(tmp_path)
+    with (
+        httpx.Client(transport=httpx.MockTransport(cdn)) as client,
+        pytest.raises(AcquisitionError, match="all archives from one export"),
+    ):
+        Downloader(client).download_all([SPEC, OTHER], raw_dir=raw_dir, manifest_path=manifest_path)
+
+    assert cdn.downloads == []
