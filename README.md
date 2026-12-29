@@ -224,6 +224,12 @@ make download
 Verified archives are reused on later runs. If a transfer was interrupted, the downloader keeps
 its `.part` file and resumes from the last saved byte when the server supports range requests.
 
+IMDb replaces its files daily. To download only the ones that changed since your copies:
+
+```console
+make download ARGS=--refresh
+```
+
 To download every archive again even when a verified local copy exists:
 
 ```console
@@ -263,10 +269,10 @@ repeatedly, instead — see
 ["Ingest a raw snapshot"](#ingest-a-raw-snapshot) below.
 
 Running the command again reuses verified source archives but deliberately creates a fresh full
-snapshot. To reacquire every archive as well, use:
+snapshot. To pick up IMDb's latest files first, use `--refresh` (`--force-download` refetches all):
 
 ```console
-make build ARGS=--force-download
+make build ARGS=--refresh
 ```
 
 The data location is independent of where the repository is cloned:
@@ -377,8 +383,9 @@ make transform
 The command builds the `staging`, `intermediate`, `marts`, and `app` schemas and prints dbt's complete
 result. Known sparse IMDb relationship gaps are measured as ratios and fail the build if they
 exceed 0.01% (0.1% for episode → title, since IMDb's episode export can list episodes newer than
-`title.basics`); they are not patched in the source data. Large title-search arrays are materialized
-as separate rollups to keep peak DuckDB memory bounded. If more than one staged build exists,
+`title.basics`); they are not patched in the source data. Director and writer name arrays are materialized
+separately to keep peak DuckDB memory bounded. A successful run also drops relations whose model
+was deleted. If more than one staged build exists,
 select the build ID printed by ingestion:
 
 ```console

@@ -1,6 +1,8 @@
 import gzip
 import hashlib
 import json
+import threading
+import time
 from dataclasses import replace
 from datetime import UTC, datetime
 from io import StringIO
@@ -564,3 +566,98 @@ def test_non_retryable_http_error_has_context(tmp_path) -> None:
         pytest.raises(AcquisitionError, match="HTTP 404"),
     ):
         Downloader(client).download_all([SPEC], raw_dir=raw_dir, manifest_path=manifest_path)
+
+
+def test_refresh_downloads_only_archives_with_a_new_etag(tmp_path) -> None:
+    other = replace(SPEC, name="other", file_name="other.tsv.gz", table_name="other")
+    bodies = {SPEC.url: _archive(), other.url: _archive()}
+    etags = {SPEC.url: '"a1"', other.url: '"b1"'}
+    downloads: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if request.headers.get("if-none-match") == etags[url]:
+            return httpx.Response(304)
+        downloads.append(url)
+        return httpx.Response(
+            200, stream=httpx.ByteStream(bodies[url]), headers={"etag": etags[url]}
+        )
+
+    raw_dir, manifest_path = _paths(tmp_path)
+    paths = {"raw_dir": raw_dir, "manifest_path": manifest_path}
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        downloader = Downloader(client, clock=lambda: NOW)
+        first = downloader.download_all([SPEC, other], **paths)
+        assert downloader.download_all([SPEC, other], refresh=True, **paths) == first
+        downloads.clear()
+
+        bodies[other.url], etags[other.url] = _archive(row="2\tnew"), '"b2"'
+        second = downloader.download_all([SPEC, other], refresh=True, **paths)
+
+    assert downloads == [other.url]
+    assert second[0] == first[0]
+    assert second[1].manifest_entry.etag == '"b2"'
+    assert second[1].path.read_bytes() == bodies[other.url]
+
+
+def test_parallel_failure_reports_real_error_and_keeps_finished_archives(tmp_path) -> None:
+    body = _archive()
+    bad = replace(SPEC, name="bad", file_name="bad.tsv.gz", table_name="bad")
+    good_saved = threading.Event()
+    raw_dir, manifest_path = _paths(tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == bad.url:
+            assert good_saved.wait(10)
+            return httpx.Response(404)
+        return httpx.Response(200, stream=httpx.ByteStream(body))
+
+    def watch_manifest() -> None:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not manifest_path.exists():
+            time.sleep(0.01)
+        good_saved.set()
+
+    watcher = threading.Thread(target=watch_manifest)
+    watcher.start()
+    with (
+        httpx.Client(transport=httpx.MockTransport(handler)) as client,
+        pytest.raises(AcquisitionError, match="HTTP 404"),
+    ):
+        Downloader(client).download_all([bad, SPEC], raw_dir=raw_dir, manifest_path=manifest_path)
+    watcher.join()
+
+    manifest = load_manifest(manifest_path)
+    assert manifest.get(SPEC.table_name) is not None
+    assert manifest.get(bad.table_name) is None
+
+
+def test_failure_stops_running_downloads_and_keeps_their_partial_files(tmp_path) -> None:
+    body = _archive(row="1\t" + "x" * 50)
+    bad = replace(SPEC, name="bad", file_name="bad.tsv.gz", table_name="bad")
+    first_chunk_sent = threading.Event()
+
+    class SlowStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield body[:10]
+            first_chunk_sent.set()
+            for _ in range(1000):
+                time.sleep(0.01)
+                yield b"\0"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == bad.url:
+            assert first_chunk_sent.wait(10)
+            return httpx.Response(404)
+        return httpx.Response(200, stream=SlowStream())
+
+    raw_dir, manifest_path = _paths(tmp_path)
+    with (
+        httpx.Client(transport=httpx.MockTransport(handler)) as client,
+        pytest.raises(AcquisitionError, match="HTTP 404"),
+    ):
+        Downloader(client, chunk_size=1).download_all(
+            [SPEC, bad], raw_dir=raw_dir, manifest_path=manifest_path
+        )
+
+    assert (raw_dir / f"{SPEC.file_name}.part").read_bytes()[:10] == body[:10]

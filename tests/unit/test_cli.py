@@ -120,12 +120,13 @@ def test_build_command_runs_complete_orchestrator_and_reports_promotion(
 
     monkeypatch.setattr(cli, "build_lakehouse", fake_build)
 
-    result = runner.invoke(cli.app, ["build", "--force-download"])
+    result = runner.invoke(cli.app, ["build", "--force-download", "--refresh"])
 
     assert result.exit_code == 0
     assert received is not None
     assert received["settings"] == settings
     assert received["force_download"] is True
+    assert received["refresh_download"] is True
     assert "Promoted build complete-build" in result.stdout
     assert "validating 31 relations" in result.stdout
 

@@ -20,3 +20,4 @@ should add a superseding ADR rather than rewriting history.
 - [0015: Load raw archives as dlt SQL models](0015-raw-archives-as-dlt-sql-models.md)
 - [0016: Serve the app from a dbt `app` schema, preloaded into memory](0016-app-serving-layer.md)
 - [0017: Pick the app's remote storage, Hugging Face or Backblaze B2, with one setting](0017-backblaze-b2-remote-storage.md)
+- [0018: Do less work per build](0018-less-work-per-build.md)

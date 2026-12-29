@@ -141,55 +141,15 @@ models:
       - {name: attributes, description: Alternate-title attribute array.}
       - {name: is_original_title, description: Whether this is the original title.}
       - {name: dlt_load_id, description: Raw ingestion lineage.}
-  - name: int_title_genre_lists
-    description: One persisted genre array per title, built separately to bound mart memory use.
+  - name: int_title_crew_lists
+    description: Director and writer name arrays per title, grain tconst, built separately to bound mart memory use.
     columns:
       - name: tconst
         description: Title key.
         data_tests:
           - not_null
+          - unique
           - relationships_with_max_orphan_ratio:
               arguments: {to: "ref('dim_titles')", field: tconst}
-      - {name: genres, description: Sorted genre array., data_tests: [not_null]}
-  - name: int_title_director_lists
-    description: One persisted director-name array per title.
-    columns:
-      - name: tconst
-        description: Title key.
-        data_tests:
-          - not_null
-          - relationships_with_max_orphan_ratio:
-              arguments: {to: "ref('dim_titles')", field: tconst}
-      - {name: directors, description: "Director-name array ordered by display name, excluding directors with no resolvable name.", data_tests: [not_null]}
-  - name: int_title_writer_lists
-    description: One persisted writer-name array per title.
-    columns:
-      - name: tconst
-        description: Title key.
-        data_tests:
-          - not_null
-          - relationships_with_max_orphan_ratio:
-              arguments: {to: "ref('dim_titles')", field: tconst}
-      - {name: writers, description: "Writer-name array ordered by display name, excluding writers with no resolvable name.", data_tests: [not_null]}
-  - name: int_title_search_core
-    description: Persisted narrow title-search attributes used to bound final mart join memory.
-    columns:
-      - {name: tconst, description: Title key., data_tests: [not_null, unique]}
-      - {name: title_type, description: IMDb title type.}
-      - {name: primary_title, description: Primary display title.}
-      - {name: original_title, description: Original title text.}
-      - {name: is_adult, description: Adult-content flag.}
-      - {name: start_year, description: Release start year.}
-      - {name: end_year, description: TV series end year.}
-      - {name: runtime_minutes, description: Runtime in minutes.}
-      - {name: episode_count, description: Episode count for parent series.}
-      - {name: average_rating, description: Optional average rating.}
-      - {name: num_votes, description: Optional vote count.}
-      - {name: genres, description: Optional genre array.}
-      - {name: dlt_load_id, description: Raw title lineage.}
-  - name: int_title_search_credits
-    description: Persisted title-grain director and writer arrays used by the title-search mart.
-    columns:
-      - {name: tconst, description: Title key., data_tests: [not_null, unique]}
-      - {name: directors, description: Optional director-name array.}
-      - {name: writers, description: Optional writer-name array.}
+      - {name: directors, description: "Director names in order, excluding unresolvable names; null when the title has no director credit."}
+      - {name: writers, description: "Writer names in order, excluding unresolvable names; null when the title has no writer credit."}

@@ -9,6 +9,9 @@ macro-paths: ["macros"]
 test-paths: ["tests"]
 clean-targets: ["target", "dbt_packages"]
 
+on-run-end:
+  - "{{ drop_removed_relations(results) }}"
+
 models:
   imdb_ducklake:
     +database: imdb_lake

@@ -1,13 +1,13 @@
 [project]
 name = "imdb-ducklake"
-version = "0.6.1"
+version = "0.7.0"
 description = "A reproducible IMDb analytics lakehouse built with dlt, DuckLake, dbt, and DuckDB."
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
 license = { file = "LICENSE" }
 dependencies = [
     "dbt-duckdb>=1.9",
-    "dlt[ducklake]>=1.29",
+    "dlt[ducklake]>=1.34",
     "duckdb>=2",
     "httpx>=0.28",
     "jinja2>=3.1",

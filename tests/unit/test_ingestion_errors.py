@@ -1,11 +1,8 @@
 """Fast failure-boundary tests for the dlt ingestion pipeline."""
 
-import importlib
 from datetime import UTC, datetime
 
-import duckdb
 import pytest
-import sqlglot
 from dlt.common.runtime.collector import LogCollector
 
 from imdb_ducklake.acquisition.downloader import VerifiedArtifact
@@ -81,24 +78,3 @@ def test_dlt_startup_failure_is_wrapped_with_catalog_context(tmp_path, monkeypat
     assert isinstance(raised.value.__cause__, RuntimeError)
     assert str(paths.catalog_path) in str(raised.value)
     assert "RuntimeError: dlt unavailable" in str(raised.value)
-
-
-def test_restores_relation_fetchone_that_dlt_still_calls() -> None:
-    ingestion_pipeline._restore_relation_fetchone()
-    ingestion_pipeline._restore_relation_fetchone()
-
-    connection = duckdb.connect()
-    try:
-        assert connection.sql("SELECT 42, 'x'").fetchone() == (42, "x")
-        assert connection.sql("SELECT 1 WHERE false").fetchone() is None
-    finally:
-        connection.close()
-
-
-def test_lets_dlt_pass_infer_schema_to_sqlglot_qualify() -> None:
-    ingestion_pipeline._drop_removed_sqlglot_qualify_argument()
-    ingestion_pipeline._drop_removed_sqlglot_qualify_argument()
-
-    lineage = importlib.import_module("dlt.dataset.lineage")
-    qualified = lineage.qualify(sqlglot.parse_one("SELECT 1 AS a"), infer_schema=True)
-    assert qualified.sql() == 'SELECT 1 AS "a"'

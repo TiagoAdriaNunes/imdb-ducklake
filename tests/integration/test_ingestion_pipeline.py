@@ -143,6 +143,13 @@ def test_loads_complete_lossless_snapshot_into_ducklake(tmp_path) -> None:
             connection.execute('SELECT "tconst" FROM imdb_lake.raw."title_basics"').fetchall()
         ) == {("tt0001",), ("tt0002",), ("tt-new",)}
 
+    # Relations left behind by deleted models; dbt's on-run-end hook must drop them.
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(f"ATTACH 'ducklake:{catalog}' AS imdb_lake (DATA_PATH '{storage}')")
+        connection.execute("CREATE SCHEMA imdb_lake.intermediate")
+        connection.execute("CREATE TABLE imdb_lake.intermediate.removed_table AS SELECT 1 AS id")
+        connection.execute("CREATE VIEW imdb_lake.intermediate.removed_view AS SELECT 1 AS id")
+
     repository_root = Path(__file__).parents[2]
     dbt_executable = Path(sys.executable).with_name("dbt.exe" if os.name == "nt" else "dbt")
     dbt_result = run_dbt(
@@ -168,6 +175,15 @@ def test_loads_complete_lossless_snapshot_into_ducklake(tmp_path) -> None:
 
     with duckdb.connect(":memory:") as connection:
         connection.execute(f"ATTACH 'ducklake:{catalog}' AS imdb_lake (DATA_PATH '{storage}')")
+        intermediate = {
+            row[0]
+            for row in connection.execute(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_catalog = 'imdb_lake' AND table_schema = 'intermediate'"
+            ).fetchall()
+        }
+        assert "int_title_crew_lists" in intermediate
+        assert not intermediate & {"removed_table", "removed_view"}
         transformed = connection.execute(
             "SELECT tconst, start_year, end_year, genres, dlt_load_id "
             "FROM imdb_lake.staging.stg_imdb__title_basics WHERE tconst = 'tt-new'"
@@ -246,7 +262,7 @@ def test_one_command_builds_validates_and_promotes_fixture_snapshot(tmp_path) ->
     )
 
     assert result.promoted.current_dir == settings.current_dir
-    assert result.validation.relation_count == 35
+    assert result.validation.relation_count == 34
     assert result.validation.mart_row_counts["marts.mart_title_search"] == 2
     # Only the movie reaches the app layer; the tvEpisode stays in the marts.
     assert result.validation.mart_row_counts["app.app_title_search"] == 1

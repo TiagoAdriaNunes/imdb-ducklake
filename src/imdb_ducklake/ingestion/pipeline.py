@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
-import inspect
 import re
 import time
 from dataclasses import dataclass
@@ -11,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 import dlt
-import duckdb
 from dlt.common.runtime.collector_base import Collector
 from dlt.common.schema import Schema
 from dlt.destinations import ducklake
@@ -109,8 +106,6 @@ def ingest_snapshot(
     pipeline_options: dict[str, Any] = {}
     if progress is not None:
         pipeline_options["progress"] = progress
-    _restore_relation_fetchone()
-    _drop_removed_sqlglot_qualify_argument()
     started = time.monotonic()
 
     try:
@@ -175,42 +170,6 @@ def _validate_complete_snapshot(artifacts: tuple[VerifiedArtifact, ...]) -> None
         )
 
 
-def _restore_relation_fetchone() -> None:
-    """Re-add ``DuckDBPyRelation.fetchone()``, removed in DuckDB 2.0.
-
-    dlt 1.31's DuckLake client still calls it when closing a connection. Delete this once a dlt
-    release stops calling it.
-    """
-    relation = duckdb.DuckDBPyRelation
-    if hasattr(relation, "fetchone"):
-        return
-
-    def fetchone(self: duckdb.DuckDBPyRelation) -> tuple[Any, ...] | None:
-        rows = self.limit(1).fetchall()
-        return rows[0] if rows else None
-
-    setattr(relation, "fetchone", fetchone)  # noqa: B010
-
-
 def _pipeline_name(build_id: str) -> str:
     normalized = re.sub(r"[^A-Za-z0-9_]", "_", build_id)
     return f"imdb_{normalized}"
-
-
-def _drop_removed_sqlglot_qualify_argument() -> None:
-    """Stop dlt 1.31 passing ``infer_schema`` to sqlglot's ``qualify``, removed in sqlglot 30.25.
-
-    dlt calls it when it builds the raw resources' SQL models. dlt's own fix (drop the argument)
-    ships only in releases that require DuckDB < 2. Delete this once a dlt release that supports
-    DuckDB 2 stops passing it.
-    """
-    lineage: Any = importlib.import_module("dlt.dataset.lineage")
-    qualify = lineage.qualify
-    if "infer_schema" in inspect.signature(qualify).parameters:
-        return
-
-    def qualify_without_infer_schema(expression: Any, **kwargs: Any) -> Any:
-        kwargs.pop("infer_schema", None)
-        return qualify(expression, **kwargs)
-
-    lineage.qualify = qualify_without_infer_schema

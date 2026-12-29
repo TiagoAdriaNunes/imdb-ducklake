@@ -55,8 +55,7 @@ REQUIRED_RELATIONS: dict[str, frozenset[str]] = {
             "dim_titles",
             "fct_episodes",
             "fct_title_ratings",
-            "int_title_director_lists",
-            "int_title_genre_lists",
+            "int_title_crew_lists",
         }
     ),
     "marts": frozenset(

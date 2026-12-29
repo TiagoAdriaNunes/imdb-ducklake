@@ -695,7 +695,7 @@ wheels = [
 
 [[package]]
 name = "imdb-ducklake"
-version = "0.6.1"
+version = "0.7.0"
 source = { editable = "." }
 dependencies = [
     { name = "dbt-duckdb" },
@@ -730,7 +730,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "dbt-duckdb", specifier = ">=1.9" },
-    { name = "dlt", extras = ["ducklake"], specifier = ">=1.29" },
+    { name = "dlt", extras = ["ducklake"], specifier = ">=1.34" },
     { name = "duckdb", specifier = ">=2" },
     { name = "great-tables", marker = "extra == 'app'", specifier = ">=0.17" },
     { name = "httpx", specifier = ">=0.28" },
